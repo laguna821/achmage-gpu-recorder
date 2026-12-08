@@ -30,3 +30,5 @@ and maintains sync. Also test silence only, normal hotkey stop, and playback-dev
 (the second should preserve silent video with the selected capture path; device removal
 should preserve video and report an audio warning). Repeat on the target Windows PC before
 replacing its installed recorder.
+
+December 8, 2026 native check: one 7.2-second recording from the Windows audio candidate contained H.264 video plus non-silent AAC stereo at 48 kHz. An earlier separate recording had no audio stream; its recorder identity was not established. No long-duration audio or output-device switching test was performed. No personal media is included in the release.

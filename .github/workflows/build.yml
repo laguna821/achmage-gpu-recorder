@@ -28,6 +28,16 @@ jobs:
             windows/Uninstall.cmd
             LICENSE
             README.md
+      - name: Package Windows prerelease
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.head_commit.message == 'Release v0.1.0-alpha.2 for Windows system audio'
+        shell: pwsh
+        run: ./windows/package.ps1
+      - uses: actions/upload-artifact@v4
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.head_commit.message == 'Release v0.1.0-alpha.2 for Windows system audio'
+        with:
+          name: windows-release
+          path: dist/AchmageRecorder-windows-x64.zip
+          if-no-files-found: error
   macos:
     runs-on: macos-14
     steps:
@@ -38,3 +48,39 @@ jobs:
         with:
           name: macos-experimental
           path: dist/*.dmg
+
+  publish-windows-audio-prerelease:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && github.event.head_commit.message == 'Release v0.1.0-alpha.2 for Windows system audio'
+    needs: windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+      - name: Publish Windows prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.1.0-alpha.2
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refusing to overwrite it." >&2
+            exit 1
+          fi
+          sha256sum AchmageRecorder-windows-x64.zip > SHA256SUMS.txt
+          cat > RELEASE_NOTES.md <<'EOF'
+          ### Windows: system audio recording
+          - Win + Left Alt + R is unchanged. The MP4 now includes an AAC stereo track from the default Windows playback device. The recorder does not open a microphone.
+          - Keep the same audio output device during a take. If audio becomes unavailable, the recorder preserves video where possible and reports an audio warning.
+          - The Windows build and audio-timestamp unit test passed. A 7.2-second recording on a physical Windows PC contained H.264 video and a non-silent 48 kHz stereo AAC track. Long-duration audio capture and device switching are not validated.
+          - The ZIP includes a per-user installer. To try without installing, exit the existing tray receiver and run AchmageRecorder.exe from the extracted folder. The Windows binary is unsigned.
+          - macOS is unchanged and this release does not include a new DMG.
+          EOF
+          gh release create "$tag" AchmageRecorder-windows-x64.zip SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Achmage Recorder 0.1.0 alpha 2 · Windows system audio" \
+            --notes-file RELEASE_NOTES.md
