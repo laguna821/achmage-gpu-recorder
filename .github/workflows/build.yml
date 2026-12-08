@@ -1,7 +1,7 @@
 name: Build platform packages
 on:
   push:
-    branches: [main]
+    branches: [main, feature/windows-system-audio]
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,6 +16,9 @@ jobs:
       - name: Build native application
         shell: pwsh
         run: ./windows/build.ps1
+      - name: Test audio timeline math
+        shell: pwsh
+        run: ./windows/build.ps1 -TestAudioTimeline
       - uses: actions/upload-artifact@v4
         with:
           name: windows-experimental

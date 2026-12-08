@@ -11,6 +11,10 @@
 #include <mfreadwrite.h>
 #include <mftransform.h>
 #include <codecapi.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
+#include <limits>
+#include "audio_timeline.h"
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
 #include <winrt/Windows.Foundation.h>
@@ -123,6 +127,34 @@ void toggle(){
  }
  CloseHandle(pi.hThread);child=pi.hProcess;state("starting");badgeShow(true);
 }
+// Read the mix from the same default playback endpoint until this take ends.
+constexpr UINT audioChannels=2, audioBlock=audioChannels*sizeof(std::int16_t);
+struct Loopback {
+ com_ptr<IAudioClient> client;
+ com_ptr<IAudioCaptureClient> capture;
+ bool started=false;
+ void open(){
+  com_ptr<IMMDeviceEnumerator> devices;
+  check_hresult(CoCreateInstance(__uuidof(MMDeviceEnumerator),nullptr,CLSCTX_INPROC_SERVER,
+   __uuidof(IMMDeviceEnumerator),devices.put_void()));
+  com_ptr<IMMDevice> endpoint;
+  check_hresult(devices->GetDefaultAudioEndpoint(eRender,eConsole,endpoint.put()));
+  check_hresult(endpoint->Activate(__uuidof(IAudioClient),CLSCTX_INPROC_SERVER,nullptr,client.put_void()));
+  WAVEFORMATEX format{WAVE_FORMAT_PCM,audioChannels,UINT(achmage::audioRate),
+   UINT(achmage::audioRate)*audioBlock,audioBlock,16,0};
+  check_hresult(client->Initialize(AUDCLNT_SHAREMODE_SHARED,AUDCLNT_STREAMFLAGS_LOOPBACK |
+   AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,10000000,0,&format,nullptr));
+  check_hresult(client->GetService(__uuidof(IAudioCaptureClient),capture.put_void()));
+ }
+ void start(){check_hresult(client->Start());started=true;}
+ void stop(){if(started){client->Stop();started=false;}}
+ ~Loopback(){stop();}
+};
+LONGLONG qpc100ns(){
+ LARGE_INTEGER counter{},frequency{};QueryPerformanceCounter(&counter);QueryPerformanceFrequency(&frequency);
+ return (counter.QuadPart/frequency.QuadPart)*achmage::audioTicks +
+  (counter.QuadPart%frequency.QuadPart)*achmage::audioTicks/frequency.QuadPart;
+}
 // Video processor converts/scales BGRA into NV12 on GPU. Only the encoded input
 // crosses to CPU memory; no unbounded frame list or software video encoder.
 struct Encoder {
@@ -132,8 +164,9 @@ struct Encoder {
  com_ptr<ID3D11Texture2D> nv, staging;
  com_ptr<ID3D11VideoProcessorOutputView> ov;
  com_ptr<IMFSinkWriter> writer;
- DWORD stream=0;UINT w=0,h=0;std::wstring encoderName;LONGLONG frame=0;
- Encoder(com_ptr<ID3D11Device> d,com_ptr<ID3D11DeviceContext> c,UINT iw,UINT ih,fs::path const&file):device(d),ctx(c){
+ DWORD stream=0,audioStream=0;UINT w=0,h=0;
+ bool hasAudio=false;LONGLONG audioWritten=0;std::wstring encoderName;LONGLONG frame=0;
+ Encoder(com_ptr<ID3D11Device> d,com_ptr<ID3D11DeviceContext> c,UINT iw,UINT ih,fs::path const&file,bool audio=false):device(d),ctx(c){
   double scale=std::min(1.0,std::min(1920.0/iw,1080.0/ih));w=std::max(2u,UINT(iw*scale)&~1u);h=std::max(2u,UINT(ih*scale)&~1u);
   vd=device.as<ID3D11VideoDevice>();vc=ctx.as<ID3D11VideoContext>();
   D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};desc.InputFrameFormat=D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;desc.InputWidth=iw;desc.InputHeight=ih;
@@ -179,7 +212,43 @@ struct Encoder {
   CoTaskMemFree(hw);wchar_t* name=nullptr;
   if(SUCCEEDED(ta->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute,&name,&length))&&name){encoderName=name;CoTaskMemFree(name);}
   else encoderName=L"verified hardware H.264";
+  if(audio){
+   auto audioType=[](GUID const&subtype,UINT bytesPerSecond,UINT block){
+    com_ptr<IMFMediaType> type;check_hresult(MFCreateMediaType(type.put()));
+    check_hresult(type->SetGUID(MF_MT_MAJOR_TYPE,MFMediaType_Audio));
+    check_hresult(type->SetGUID(MF_MT_SUBTYPE,subtype));
+    check_hresult(type->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS,audioChannels));
+    check_hresult(type->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,UINT(achmage::audioRate)));
+    check_hresult(type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE,16));
+    check_hresult(type->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND,bytesPerSecond));
+    if(block)check_hresult(type->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT,block));
+    return type;
+   };
+   auto aac=audioType(MFAudioFormat_AAC,16000,0);
+   check_hresult(aac->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE,0));
+   check_hresult(aac->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,0x29));
+   check_hresult(writer->AddStream(aac.get(),&audioStream));
+   auto pcm=audioType(MFAudioFormat_PCM,UINT(achmage::audioRate)*audioBlock,audioBlock);
+   check_hresult(writer->SetInputMediaType(audioStream,pcm.get(),nullptr));
+   hasAudio=true;
+  }
   check_hresult(writer->BeginWriting());
+ }
+ void writeAudio(BYTE const*data,UINT frames){
+  if(!hasAudio||!frames)return;
+  auto bytes=frames*audioBlock;
+  com_ptr<IMFMediaBuffer> buf;check_hresult(MFCreateMemoryBuffer(bytes,buf.put()));
+  BYTE* dst=nullptr;check_hresult(buf->Lock(&dst,nullptr,nullptr));
+  if(data)memcpy(dst,data,bytes);else memset(dst,0,bytes);
+  check_hresult(buf->Unlock());check_hresult(buf->SetCurrentLength(bytes));
+  com_ptr<IMFSample> sample;check_hresult(MFCreateSample(sample.put()));check_hresult(sample->AddBuffer(buf.get()));
+  auto start=achmage::audioTime(audioWritten),end=achmage::audioTime(audioWritten+frames);
+  check_hresult(sample->SetSampleTime(start));check_hresult(sample->SetSampleDuration(end-start));
+  check_hresult(writer->WriteSample(audioStream,sample.get()));audioWritten+=frames;
+ }
+ void padAudio(LONGLONG target){
+  if(!hasAudio)return;
+  while(audioWritten<target)writeAudio(nullptr,UINT(std::min<LONGLONG>(4800,target-audioWritten)));
  }
  void write(ID3D11Texture2D* texture){
   D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC id{};id.ViewDimension=D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -199,7 +268,7 @@ struct Encoder {
 };
 int worker(HMONITOR monitor,fs::path output,int seconds,HANDLE parentWatch){
  HANDLE stop=OpenEventW(SYNCHRONIZE,FALSE,STOPNAME);if(!stop||!parentWatch){if(stop)CloseHandle(stop);if(parentWatch)CloseHandle(parentWatch);return 2;}
- fs::path partial=output.wstring()+L".partial.mp4";ULONGLONG frames=0,dropped=0;std::wstring name,error;bool ok=false;
+ fs::path partial=output.wstring()+L".partial.mp4";ULONGLONG frames=0,dropped=0;std::wstring name,error,audioWarning;bool ok=false,audioTrack=false;LONGLONG audioFrames=0;
  try{
   if(!freeSpace(output.parent_path()))throw std::runtime_error("Less than 2GiB free");
   init_apartment(apartment_type::multi_threaded);check_hresult(MFStartup(MF_VERSION));
@@ -220,11 +289,46 @@ int worker(HMONITOR monitor,fs::path output,int seconds,HANDLE parentWatch){
   auto wd=insp.as<IDirect3DDevice>();auto size=item.Size();
   auto pool=Direct3D11CaptureFramePool::CreateFreeThreaded(wd,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,size);
   auto session=pool.CreateCaptureSession(item);session.IsCursorCaptureEnabled(true);
-  Encoder encoder(d,c,size.Width,size.Height,partial);name=encoder.encoderName;
+  Loopback loop;
+  bool loopReady=false;
+  try{loop.open();loopReady=true;}
+  catch(hresult_error const&e){audioWarning=e.message().c_str();failedCall.clear();}
+  Encoder encoder(d,c,size.Width,size.Height,partial,loopReady);name=encoder.encoderName;audioTrack=encoder.hasAudio;
   std::mutex m;std::condition_variable ready;Direct3D11CaptureFrame latest{nullptr};std::atomic<bool> closing{false},gone{false};
   auto token=pool.FrameArrived([&](auto const&p,auto const&){try{auto f=p.TryGetNextFrame();if(f){std::lock_guard<std::mutex> lock(m);if(closing){f.Close();return;}if(latest){latest.Close();++dropped;}latest=f;ready.notify_one();}}catch(...){gone=true;ready.notify_one();}});
   auto closed=item.Closed([&](auto const&,auto const&){gone=true;ready.notify_one();});
+  auto audioAnchor=qpc100ns();
   session.StartCapture();
+  if(loopReady){
+   try{loop.start();}
+   catch(hresult_error const&e){audioWarning=e.message().c_str();loopReady=false;failedCall.clear();}
+  }
+  // Drive both streams from this worker. Capture failures do not destroy video.
+  auto drainAudio=[&](LONGLONG limit){
+   if(!loopReady)return;
+   for(unsigned packets=0;packets<128;++packets){
+    UINT nextPacket=0;HRESULT hr=loop.capture->GetNextPacketSize(&nextPacket);
+    if(FAILED(hr)){audioWarning=hresult_error(hr).message().c_str();loopReady=false;break;}
+    if(!nextPacket)break;
+    BYTE* data=nullptr;UINT count=0;DWORD flags=0;UINT64 qpc=0;
+    hr=loop.capture->GetBuffer(&data,&count,&flags,nullptr,&qpc);
+    if(hr==AUDCLNT_S_BUFFER_EMPTY)break;
+    if(FAILED(hr)){audioWarning=hresult_error(hr).message().c_str();loopReady=false;break;}
+    try{
+     const auto now=qpc100ns();
+     const auto position=!(flags&AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)&&qpc&&
+      qpc<=UINT64(now+achmage::audioTicks) ?
+      achmage::audioFrame(LONGLONG(qpc)-audioAnchor) : encoder.audioWritten;
+     auto slice=achmage::audioSlice(encoder.audioWritten,position,count,limit);
+     if(slice.count){
+      encoder.padAudio(encoder.audioWritten+slice.gap);
+      encoder.writeAudio(!(flags&AUDCLNT_BUFFERFLAGS_SILENT)&&data?data+slice.skip*audioBlock:nullptr,UINT(slice.count));
+     }
+    }catch(...){loop.capture->ReleaseBuffer(count);throw;}
+    hr=loop.capture->ReleaseBuffer(count);
+    if(FAILED(hr)){audioWarning=hresult_error(hr).message().c_str();loopReady=false;break;}
+   }
+  };
   std::ofstream(dataDir()/L"worker-ready")<<GetCurrentProcessId();
   com_ptr<ID3D11Texture2D> cached;
   auto start=std::chrono::steady_clock::now(), next=start;
@@ -241,11 +345,21 @@ int worker(HMONITOR monitor,fs::path output,int seconds,HANDLE parentWatch){
      if(!cached){D3D11_TEXTURE2D_DESC td{};texture->GetDesc(&td);td.BindFlags=D3D11_BIND_RENDER_TARGET;td.MiscFlags=0;check_hresult(d->CreateTexture2D(&td,nullptr,cached.put()));}
      c->CopyResource(cached.get(),texture.get());f.Close();
     }
-    if(cached){encoder.write(cached.get());next+=std::chrono::microseconds(33333);std::this_thread::sleep_until(next);}
+    if(cached){
+     drainAudio((std::numeric_limits<LONGLONG>::max)());
+     encoder.write(cached.get());
+     // Allow late packets 500 ms before filling a persistent silent gap.
+     if(encoder.hasAudio)encoder.padAudio(std::min<LONGLONG>(
+      encoder.frame*achmage::audioRate/30,achmage::audioFrame(qpc100ns()-audioAnchor-achmage::audioTicks/2)));
+     next+=std::chrono::microseconds(33333);std::this_thread::sleep_until(next);
+    }
    }
   }catch(...){closing=true;session.Close();pool.FrameArrived(token);item.Closed(closed);pool.Close();throw;}
   closing=true;session.Close();pool.FrameArrived(token);item.Closed(closed);
   {std::lock_guard<std::mutex> lock(m);if(latest){latest.Close();latest=nullptr;}}pool.Close();
+  auto audioLimit=encoder.frame*achmage::audioRate/30;
+  if(encoder.hasAudio&&encoder.frame){drainAudio(audioLimit);encoder.padAudio(audioLimit);}
+  loop.stop();audioFrames=encoder.audioWritten;
   encoder.finish();frames=encoder.frame;
   if(!MoveFileExW(partial.c_str(),output.c_str(),MOVEFILE_WRITE_THROUGH))throw hresult_error(HRESULT_FROM_WIN32(GetLastError()));
   ok=true;
@@ -253,7 +367,8 @@ int worker(HMONITOR monitor,fs::path output,int seconds,HANDLE parentWatch){
  catch(std::exception const&e){error=to_hstring(e.what()).c_str();}
  CloseHandle(stop);CloseHandle(parentWatch);MFShutdown();
  atomicText(dataDir()/L"last-recording.json","{\"success\":"+std::string(ok?"true":"false")+",\"frames\":"+std::to_string(frames)+
- ",\"droppedCaptureFrames\":"+std::to_string(dropped)+",\"hardwareEncoder\":\""+escape(name)+"\",\"file\":\""+escape(ok?output.wstring():partial.wstring())+"\",\"error\":\""+escape(error)+"\"}\n");
+ ",\"audioTrack\":"+std::string(audioTrack?"true":"false")+",\"audioFrames\":"+std::to_string(audioFrames)+
+ ",\"audioWarning\":\""+escape(audioWarning)+"\",\"droppedCaptureFrames\":"+std::to_string(dropped)+",\"hardwareEncoder\":\""+escape(name)+"\",\"file\":\""+escape(ok?output.wstring():partial.wstring())+"\",\"error\":\""+escape(error)+"\"}\n");
  return ok?0:1;
 }
 void poll(){
@@ -261,7 +376,13 @@ void poll(){
  if(WaitForSingleObject(child,0)!=WAIT_OBJECT_0){
   state(WaitForSingleObject(stopEvent,0)==WAIT_OBJECT_0?"stopping":fs::exists(dataDir()/L"worker-ready")?"recording":"starting");return;}
  DWORD code=1;GetExitCodeProcess(child,&code);CloseHandle(child);child=nullptr;badgeShow(false);
- if(code==0){state("idle");notify(L"녹화 저장 완료",currentFile);}
+ if(code==0){
+  state("idle");
+  auto result=readText(dataDir()/L"last-recording.json");
+  if(result.find("\"audioWarning\":\"\"")==std::string::npos)
+   notify(L"녹화 저장 · 오디오 경고",L"PC 오디오를 전부 녹음하지 못했습니다. 녹화 파일과 오류 기록을 확인해 주세요.");
+  else notify(L"녹화 저장 완료",currentFile);
+ }
  else {state("error",L"녹화 실패. last-recording.json에 원인을 기록했습니다.");notify(L"녹화 실패",L"소프트웨어 인코딩으로 전환하지 않았습니다. 오류 기록을 확인해 주세요.");}
  if(exitWhenDone)PostQuitMessage(0);
 }

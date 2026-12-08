@@ -15,3 +15,18 @@ Windows11Home23H2 build22631, MSVC14.29, SDK26100.
 - macOS Universal Intel/Apple Silicon app and DMG compile successfully in GitHub Actions. Screen capture permission, actual recording, static-frame end timing, RAM and wake/sleep require a real Mac test. Ad-hoc signed, not notarized.
 
 No personal test video is published.
+
+## Windows system audio change
+
+The portable audio-timeline test covers gaps, overlaps, packet clipping and timestamp
+conversion. Build it with a C++17 compiler, e.g.
+`c++ -std=c++17 windows/test_audio_timeline.cpp -o /tmp/audio-timeline && /tmp/audio-timeline`.
+
+Native verification required: retain the current installed recorder, build the candidate,
+then test a short capture from the candidate with the intended default playback device.
+Play a known tone, leave a silent gap, then play it again, with the microphone disabled.
+Confirm the saved MP4 has both H.264 and AAC streams, includes both tones and the gap,
+and maintains sync. Also test silence only, normal hotkey stop, and playback-device removal
+(the second should preserve silent video with the selected capture path; device removal
+should preserve video and report an audio warning). Repeat on the target Windows PC before
+replacing its installed recorder.

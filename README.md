@@ -8,7 +8,8 @@ GPL-3.0-only. See LICENSE and UPSTREAM.md.
 
 - Windows: Win + Left Alt + R starts/stops the display under the mouse.
 - macOS: Cmd + Option + R (experimental, requires Screen Recording permission).
-- Silent video with cursor, H.264 MP4,30fps, at most1920×1080 preserving aspect ratio.
+- Video with cursor, H.264 MP4,30fps, at most1920×1080 preserving aspect ratio.
+- Windows: records PC playback from the default output device into an AAC track. No microphone is opened. macOS still records silent video.
 - Saved locally in your actual Downloads folder as Video_DATE_TIME.mp4.
 - No uploads, AI calls, subscriptions, replay buffer or automatic video deletion.
 - The hotkey receiver stays idle; the recording worker exits after finalizing.
@@ -28,6 +29,8 @@ Commands: install, uninstall, toggle, stop, status, exit, inspect, verify FILE.
 Install.cmd installs the executable for the current user and a Startup shortcut.
 Uninstall.cmd stops the receiver normally and removes only its executable/shortcut.
 Recordings remain. No administrator rights required for this application.
+
+Use the Windows default playback device for the app you want to record (in Zoom, set Speaker to Same as System). A recording captures all sound sent to that device, not just one app. Keep the device unchanged during a take. If playback capture becomes unavailable, the recorder preserves video and reports an audio warning. Test a short recording before a long session.
 
 The executable is not signed. This is an alpha release; runtime verification and
 remaining native checks are in VALIDATION.md. If Windows retains a reserved
